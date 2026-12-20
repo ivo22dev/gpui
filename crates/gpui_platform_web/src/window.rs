@@ -144,7 +144,7 @@ impl WebWindow {
 
     pub(crate) fn new(
         _handle: AnyWindowHandle,
-        _params: WindowParams,
+        params: WindowParams,
         context: &WgpuContext,
         canvas: web_sys::HtmlCanvasElement,
         surface: wgpu::Surface<'static>,
@@ -177,6 +177,11 @@ impl WebWindow {
             .flatten()
             .is_some_and(|query| query.matches());
         let ime_mirror = ImeMirror::new(&document, &body, touch_input)?;
+        // An embedded window can finish loading after the user has already
+        // focused a host control. Pointer input still focuses the mirror later.
+        if params.focus {
+            ime_mirror.focus();
+        }
         let mut viewport = WebViewport::new(&document)?;
         viewport.update(&browser_window, &canvas)?;
 
