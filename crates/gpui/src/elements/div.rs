@@ -15,6 +15,11 @@
 //! and Tailwind-like styling that you can use to build your own custom elements. Div is
 //! constructed by combining these two systems into an all-in-one element.
 
+/// Optional host overlay for scrollable divs and virtual lists. Receives the
+/// viewport, shared offset and layout-computed limits after children paint.
+pub struct ScrollDecoration(pub fn(&Hitbox, Rc<RefCell<Point<Pixels>>>, Point<Pixels>, &mut Window, &mut App));
+impl Global for ScrollDecoration {}
+
 use crate::{
     Action, AnyDrag, AnyElement, AnyTooltip, AnyView, App, BackGestureEvent, Bounds, ClickEvent,
     DispatchPhase, Display, Element, ElementId, Entity, EntityId, ExternalDragPayload,
@@ -402,6 +407,11 @@ impl Interactivity {
         listener: impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static,
     ) {
         self.on_scroll(listener);
+    }
+
+    /// Set the raw touch handler. See [`InteractiveElement::on_touch`].
+    pub fn on_touch(&mut self, listener: impl Fn(&crate::TouchEvent, &mut Window, &mut App) + 'static) {
+        self.touch_listener = Some(std::rc::Rc::new(listener));
     }
 
     /// Bind the given callback to pinch gesture events during the bubble phase.
@@ -1095,6 +1105,14 @@ pub trait InteractiveElement: Sized {
         listener: impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_scroll(listener)
+    }
+
+    /// Capture raw contacts starting on this element, bypassing gesture recognition.
+    /// The topmost registered target owns each contact until end or cancellation,
+    /// even outside its bounds. Positions use window coordinates.
+    fn on_touch(mut self, listener: impl Fn(&crate::TouchEvent, &mut Window, &mut App) + 'static) -> Self {
+        self.interactivity().on_touch(listener);
+        self
     }
 
     /// Bind the given callback to pinch gesture events during the bubble phase.
@@ -2232,6 +2250,7 @@ pub struct Interactivity {
     pub(crate) key_context: Option<KeyContext>,
     pub(crate) focusable: bool,
     pub(crate) tracked_focus_handle: Option<FocusHandle>,
+    pub(crate) scroll_limit: Point<Pixels>,
     pub(crate) tracked_scroll_handle: Option<ScrollHandle>,
     pub(crate) scroll_anchor: Option<ScrollAnchor>,
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
@@ -2259,6 +2278,7 @@ pub struct Interactivity {
     pub(crate) mouse_exit_listeners: Vec<MouseExitListener>,
     pub(crate) file_drop_exit_listeners: Vec<FileDropExitListener>,
     pub(crate) scroll_listeners: Vec<ScrollListener>,
+    pub(crate) touch_listener: Option<crate::window::RawTouchListener>,
     pub(crate) pinch_listeners: Vec<PinchListener>,
     pub(crate) back_gesture_listeners: Vec<BackGestureListener>,
     pub(crate) key_down_listeners: Vec<KeyDownListener>,
@@ -2528,6 +2548,7 @@ impl Interactivity {
             || !self.click_listeners.is_empty()
             || !self.aux_click_listeners.is_empty()
             || !self.scroll_listeners.is_empty()
+            || self.touch_listener.is_some()
             || self.has_pinch_listeners()
             || !self.back_gesture_listeners.is_empty()
             || self.drag_listener.is_some()
@@ -2538,7 +2559,7 @@ impl Interactivity {
     }
 
     fn clamp_scroll_position(
-        &self,
+        &mut self,
         bounds: Bounds<Pixels>,
         style: &Style,
         window: &mut Window,
@@ -2588,6 +2609,7 @@ impl Interactivity {
             let scroll_max = Point::from(padded_content_size - bounds.size)
                 .map(round_to_two_decimals)
                 .max(&Default::default());
+            self.scroll_limit = scroll_max;
             // Clamp scroll offset in case scroll max is smaller now (e.g., if children
             // were removed or the bounds became larger).
             let mut scroll_offset = scroll_offset.borrow_mut();
@@ -2727,6 +2749,17 @@ impl Interactivity {
                                         }
 
                                         f(&style, window, cx);
+                                        // Post-order gives nested viewports first choice of pointer input.
+                                        if let (Some(hit), Some(offset), Some(paint)) = (
+                                            hitbox, self.scroll_offset.as_ref(),
+                                            cx.try_global::<ScrollDecoration>().map(|hook| hook.0),
+                                        ) {
+                                            let mut limit = self.scroll_limit;
+                                            if style.overflow.x != Overflow::Scroll {
+                                                limit.x = Pixels::ZERO;
+                                            }
+                                            paint(hit, offset.clone(), limit, window, cx);
+                                        }
 
                                         if let Some(_hitbox) = hitbox {
                                             #[cfg(any(feature = "inspector", debug_assertions))]
@@ -2949,6 +2982,9 @@ impl Interactivity {
             })
         }
 
+        if let Some(listener) = self.touch_listener.take() {
+            window.register_touch_target(hitbox.id, listener);
+        }
         for listener in self.pinch_listeners.drain(..) {
             let hitbox = hitbox.clone();
             window.on_mouse_event(move |event: &PinchEvent, phase, window, cx| {

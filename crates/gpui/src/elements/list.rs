@@ -68,6 +68,7 @@ struct StateInner {
     reset: bool,
     scroll_handler: Option<Box<dyn FnMut(&ListScrollEvent, &mut Window, &mut App)>>,
     scrollbar_drag_start_height: Option<Pixels>,
+    decoration_offset: Rc<RefCell<Point<Pixels>>>,
     measuring_behavior: ListMeasuringBehavior,
     item_measurement_ready: Option<Box<dyn Fn(usize, &App) -> bool>>,
     follow_state: FollowState,
@@ -318,6 +319,7 @@ impl ListState {
             scroll_handler: None,
             reset: false,
             scrollbar_drag_start_height: None,
+            decoration_offset: Default::default(),
             measuring_behavior: ListMeasuringBehavior::default(),
             item_measurement_ready: None,
             follow_state: FollowState::default(),
@@ -1628,6 +1630,19 @@ impl Element for List {
                 item.element.paint(window, cx);
             }
         });
+        // A variable-height list stores an item anchor, not a pixel offset.
+        // Only update the anchor when the host actually moved the scrollbar.
+        if let Some(paint) = cx.try_global::<crate::ScrollDecoration>().map(|hook| hook.0) {
+            let offset = self.state.0.borrow().decoration_offset.clone();
+            let before = self.state.scroll_px_offset_for_scrollbar();
+            *offset.borrow_mut() = before;
+            paint(&prepaint.hitbox, offset.clone(), self.state.max_offset_for_scrollbar(), window, cx);
+            let after = *offset.borrow();
+            if before != after {
+                self.state.set_offset_from_scrollbar(after);
+                cx.notify(current_view);
+            }
+        }
     }
 }
 

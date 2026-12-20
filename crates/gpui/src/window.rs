@@ -747,6 +747,8 @@ pub struct DismissEvent;
 
 type FrameCallback = Box<dyn FnOnce(&mut Window, &mut App)>;
 
+pub(crate) type RawTouchListener = Rc<dyn Fn(&TouchEvent, &mut Window, &mut App)>;
+
 pub(crate) type AnyMouseListener =
     Box<dyn FnMut(&dyn Any, DispatchPhase, &mut Window, &mut App) + 'static>;
 
@@ -1055,6 +1057,7 @@ pub(crate) struct Frame {
     pub(crate) window_active: bool,
     pub(crate) element_states: FxHashMap<(GlobalElementId, TypeId), ElementStateBox>,
     accessed_element_states: Vec<(GlobalElementId, TypeId)>,
+    touch_listeners: Vec<(HitboxId, RawTouchListener)>,
     pub(crate) mouse_listeners: Vec<Option<AnyMouseListener>>,
     pub(crate) dispatch_tree: DispatchTree,
     pub(crate) scene: Scene,
@@ -1091,6 +1094,7 @@ pub(crate) struct PaintIndex {
     scene_index: usize,
     #[cfg(any(test, feature = "test-support"))]
     debug_bounds_index: usize,
+    touch_listeners_index: usize,
     mouse_listeners_index: usize,
     input_handlers_index: usize,
     cursor_styles_index: usize,
@@ -1113,6 +1117,7 @@ impl Frame {
             window_active: false,
             element_states: FxHashMap::default(),
             accessed_element_states: Vec::new(),
+            touch_listeners: Vec::new(),
             mouse_listeners: Vec::new(),
             dispatch_tree,
             scene: Scene::default(),
@@ -1141,6 +1146,7 @@ impl Frame {
     pub(crate) fn clear(&mut self) {
         self.element_states.clear();
         self.accessed_element_states.clear();
+        self.touch_listeners.clear();
         self.mouse_listeners.clear();
         self.dispatch_tree.clear();
         self.scene.clear();
@@ -1585,6 +1591,7 @@ pub struct Window {
     #[cfg(feature = "profiler")]
     pub(crate) window_profiler: profiler::WindowProfiler,
     last_input_modality: InputModality,
+    touch_captures: FxHashMap<crate::TouchId, RawTouchListener>,
     touch_gestures: TouchGestureRecognizer,
     touch_prediction_enabled: bool,
     long_press_timer: Option<Task<()>>,
@@ -1609,6 +1616,8 @@ pub struct Window {
     #[cfg(feature = "profiler")]
     debug_frame_overlay: crate::debug_overlay::DebugFrameOverlay,
     pub(crate) a11y: A11y,
+    #[cfg(target_arch = "wasm32")]
+    web_accessibility: Option<fn(&accesskit::TreeUpdate)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2784,6 +2793,7 @@ impl Window {
             #[cfg(feature = "profiler")]
             window_profiler: profiler::WindowProfiler::new(handle.window_id())?,
             last_input_modality: InputModality::Mouse,
+            touch_captures: FxHashMap::default(),
             touch_gestures: TouchGestureRecognizer::new(
                 cx.platform
                     .gestures()
@@ -2808,6 +2818,8 @@ impl Window {
             inspector: None,
             #[cfg(feature = "profiler")]
             debug_frame_overlay: crate::debug_overlay::DebugFrameOverlay::new(),
+            #[cfg(target_arch = "wasm32")]
+            web_accessibility: None,
             a11y: A11y::new(
                 a11y_active_flag,
                 accessibility_force_disabled,
@@ -4578,6 +4590,10 @@ impl Window {
                     "Sending a11y tree update: {} nodes",
                     tree_update.nodes.len()
                 );
+                #[cfg(target_arch = "wasm32")]
+                if let Some(publish) = self.web_accessibility {
+                    publish(&tree_update);
+                }
                 self.platform_window.a11y_tree_update(tree_update);
             }
         }
@@ -4853,6 +4869,7 @@ impl Window {
             scene_index: self.next_frame.scene.len(),
             #[cfg(any(test, feature = "test-support"))]
             debug_bounds_index: self.next_frame.debug_bounds_records.len(),
+            touch_listeners_index: self.next_frame.touch_listeners.len(),
             mouse_listeners_index: self.next_frame.mouse_listeners.len(),
             input_handlers_index: self.next_frame.input_handlers.len(),
             cursor_styles_index: self.next_frame.cursor_styles.len(),
@@ -4883,6 +4900,10 @@ impl Window {
                 [range.start.input_handlers_index..range.end.input_handlers_index]
                 .iter_mut()
                 .map(|handler| handler.take()),
+        );
+        self.next_frame.touch_listeners.extend_from_slice(
+            &self.rendered_frame.touch_listeners
+                [range.start.touch_listeners_index..range.end.touch_listeners_index],
         );
         self.next_frame.mouse_listeners.extend(
             self.rendered_frame.mouse_listeners
@@ -6820,6 +6841,34 @@ impl Window {
         self.touch_prediction_enabled = enabled;
     }
 
+    pub(crate) fn register_touch_target(&mut self, id: HitboxId, listener: RawTouchListener) {
+        self.next_frame.touch_listeners.push((id, listener));
+    }
+
+    // Capture the callback, not the frame-local hitbox ID. A redraw between
+    // contacts must not redirect an existing finger to a different element.
+    fn raw_touch_target(&mut self, event: &TouchEvent) -> Option<RawTouchListener> {
+        use crate::TouchPhase;
+        match event.phase {
+            TouchPhase::Started => {
+                let frame = &self.rendered_frame;
+                if frame.touch_listeners.is_empty() {
+                    return None;
+                }
+                let hit = frame.hit_test(event.position);
+                let listener = hit.ids[..hit.hover_hitbox_count].iter().find_map(|id| {
+                    frame.touch_listeners.iter().rev()
+                        .find(|(target, _)| target == id)
+                        .map(|(_, listener)| listener.clone())
+                })?;
+                self.touch_captures.insert(event.id, listener.clone());
+                Some(listener)
+            }
+            TouchPhase::Moved => self.touch_captures.get(&event.id).cloned(),
+            TouchPhase::Ended | TouchPhase::Cancelled => self.touch_captures.remove(&event.id),
+        }
+    }
+
     /// Runs the portable gesture recognizer over a raw touch event and
     /// dispatches whatever it resolves (scroll steps, synthesized taps)
     /// through the ordinary mouse-event path.
@@ -6827,6 +6876,12 @@ impl Window {
         let mut event = event.clone();
         if !self.touch_prediction_enabled {
             event.predicted_position = None;
+        }
+        if let Some(listener) = self.raw_touch_target(&event) {
+            listener(&event, self, cx);
+            self.prevent_default();
+            cx.stop_propagation();
+            return;
         }
         let recognized_gestures = self.touch_gestures.handle_event(&event);
         if event.phase == crate::TouchPhase::Started
@@ -8016,6 +8071,14 @@ impl Window {
     /// with the window, for others it's just a simple global function call.
     pub fn play_system_bell(&self) {
         self.platform_window.play_system_bell()
+    }
+
+    /// Attach a DOM adapter on web platforms with no native AccessKit adapter.
+    #[cfg(target_arch = "wasm32")]
+    pub fn set_web_accessibility(&mut self, publish: Option<fn(&accesskit::TreeUpdate)>) {
+        self.web_accessibility = publish;
+        self.a11y.active_flag.store(publish.is_some(), std::sync::atomic::Ordering::SeqCst);
+        self.refresh();
     }
 
     /// Returns whether accessibility support is enabled for this window.

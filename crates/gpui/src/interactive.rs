@@ -111,9 +111,9 @@ pub struct TouchId(pub u64);
 /// A raw touch event from the platform.
 ///
 ///
-/// Dispatch contract (core implementation pending): a touch is hit-tested
+/// For elements using `on_touch`, a touch is hit-tested
 /// once, at [`TouchPhase::Started`], occlusion-aware; all subsequent events
-/// for the same [`TouchId`] are delivered to the elements under the starting
+/// for the same [`TouchId`] are delivered to the topmost registered target at the starting
 /// position, even after the touch moves outside them.
 #[derive(Clone, Debug, Default)]
 pub struct TouchEvent {
